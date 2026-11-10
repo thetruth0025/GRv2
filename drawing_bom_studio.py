@@ -49,7 +49,7 @@ Requirements:
 
 from __future__ import annotations
 
-__version__ = "2.47.0"
+__version__ = "2.48.0"
 
 import argparse
 import datetime
@@ -4785,21 +4785,45 @@ def _xlsx_escape(v) -> str:
 
 
 def write_simple_xlsx(out_path, headers: list, data_rows: list,
-                      sheet_name: str = "Sheet1") -> Path:
+                      sheet_name: str = "Sheet1", center: bool = False,
+                      grey_empty: bool = False) -> Path:
     """Write a minimal, valid .xlsx (inline strings, one worksheet) with a
     bold, colored header row and auto-sized columns. ``headers`` is a list of
-    column titles; ``data_rows`` a list of row value-lists."""
+    column titles; ``data_rows`` a list of row value-lists.
+
+    ``center`` centers every cell's text (horizontally and vertically).
+    ``grey_empty`` fills the empty ("unused") cells of each data row with a
+    light-grey background, so blank cells in a populated row read as
+    intentionally empty."""
     out_path = Path(out_path)
     ncol = max(len(headers), 1)
     cols = [_col_letters(i + 1) for i in range(ncol)]
 
-    def row_xml(rn, vals, style=""):
+    # Style indices in styles.xml below: 1 = header, 2 = centered data,
+    # 3 = centered + grey (empty cell).
+    data_style = "2" if center else ""
+    empty_style = "3" if grey_empty else data_style
+
+    def _cell(i, rn, v, style):
         s = f' s="{style}"' if style else ""
-        cells = "".join(
-            f'<c r="{cols[i]}{rn}"{s} t="inlineStr"><is><t xml:space='
-            f'"preserve">{_xlsx_escape(v)}</t></is></c>'
-            for i, v in enumerate(vals) if i < len(cols))
+        return (f'<c r="{cols[i]}{rn}"{s} t="inlineStr"><is><t xml:space='
+                f'"preserve">{_xlsx_escape(v)}</t></is></c>')
+
+    def row_xml(rn, vals, style=""):
+        cells = "".join(_cell(i, rn, v, style)
+                        for i, v in enumerate(vals) if i < len(cols))
         return f'<row r="{rn}">{cells}</row>'
+
+    def data_row_xml(rn, vals):
+        # Emit every column so empty "unused" cells can be greyed; a cell is
+        # empty when its value is blank.
+        cells = []
+        for i in range(ncol):
+            v = vals[i] if i < len(vals) else ""
+            is_empty = v is None or str(v).strip() == ""
+            cells.append(_cell(i, rn, v, empty_style if is_empty
+                               else data_style))
+        return f'<row r="{rn}">{"".join(cells)}</row>'
 
     # Auto-fit column widths from the longest cell (capped).
     widths = []
@@ -4814,7 +4838,7 @@ def write_simple_xlsx(out_path, headers: list, data_rows: list,
         for i, w in enumerate(widths)) + "</cols>")
 
     sd = row_xml(1, headers, style="1")  # header row -> styled
-    sd += "".join(row_xml(i + 2, r) for i, r in enumerate(data_rows))
+    sd += "".join(data_row_xml(i + 2, r) for i, r in enumerate(data_rows))
     sheet = ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
              '<worksheet xmlns="http://schemas.openxmlformats.org/'
              'spreadsheetml/2006/main">' + colsxml + '<sheetData>' + sd
@@ -4826,17 +4850,26 @@ def write_simple_xlsx(out_path, headers: list, data_rows: list,
               '<font><sz val="11"/><name val="Calibri"/></font>'
               '<font><b/><color rgb="FFFFFFFF"/><sz val="11"/>'
               '<name val="Calibri"/></font></fonts>'
-              '<fills count="3"><fill><patternFill patternType="none"/></fill>'
+              '<fills count="4"><fill><patternFill patternType="none"/></fill>'
               '<fill><patternFill patternType="gray125"/></fill>'
               '<fill><patternFill patternType="solid">'
               '<fgColor rgb="FF2563EB"/><bgColor indexed="64"/>'
+              '</patternFill></fill>'
+              '<fill><patternFill patternType="solid">'
+              '<fgColor rgb="FFD9D9D9"/><bgColor indexed="64"/>'
               '</patternFill></fill></fills>'
               '<borders count="1"><border/></borders>'
               '<cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" '
-              'borderId="0"/></cellStyleXfs><cellXfs count="2">'
+              'borderId="0"/></cellStyleXfs><cellXfs count="4">'
               '<xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>'
               '<xf numFmtId="0" fontId="1" fillId="2" borderId="0" xfId="0" '
               'applyFont="1" applyFill="1" applyAlignment="1">'
+              '<alignment horizontal="center" vertical="center"/></xf>'
+              '<xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0" '
+              'applyAlignment="1">'
+              '<alignment horizontal="center" vertical="center"/></xf>'
+              '<xf numFmtId="0" fontId="0" fillId="3" borderId="0" xfId="0" '
+              'applyFill="1" applyAlignment="1">'
               '<alignment horizontal="center" vertical="center"/></xf>'
               '</cellXfs></styleSheet>')
     sn = _xlsx_escape(sheet_name)[:31] or "Sheet1"
@@ -5090,7 +5123,8 @@ def export_bom_diff(old_path, new_path, out_path) -> tuple:
             "desc"]
     data = [[r.get(k, "") for k in keys] for r in rows]
     _fname, sheet_name = bom_diff_titles(old_path, new_path)
-    write_simple_xlsx(out_path, headers, data, sheet_name=sheet_name)
+    write_simple_xlsx(out_path, headers, data, sheet_name=sheet_name,
+                      center=True, grey_empty=True)
     counts = {
         "added": sum(1 for r in rows if r["change"] == "Added"),
         "removed": sum(1 for r in rows if r["change"] == "Removed"),
@@ -5326,7 +5360,8 @@ def export_visio_sheet_bom_diff(old_path, new_path, out_path) -> tuple:
     keys = ["cable", "part", "desc", "change", "old_qty", "new_qty"]
     data = [[r.get(k, "") for k in keys] for r in rows]
     _fname, sheet_name = visio_sheet_diff_titles(old_path, new_path)
-    write_simple_xlsx(out_path, headers, data, sheet_name=sheet_name)
+    write_simple_xlsx(out_path, headers, data, sheet_name=sheet_name,
+                      center=True, grey_empty=True)
     counts = {
         "added": sum(1 for r in rows if r["change"] == "Added"),
         "removed": sum(1 for r in rows if r["change"] == "Removed"),
