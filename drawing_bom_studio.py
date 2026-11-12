@@ -49,7 +49,7 @@ Requirements:
 
 from __future__ import annotations
 
-__version__ = "2.49.0"
+__version__ = "2.50.0"
 
 import argparse
 import datetime
@@ -4993,15 +4993,43 @@ def _norm_bom_qty(q) -> str:
         return q
 
 
+# Header spellings for the line-item / line-number column of a BOM.
+_ITEM_HEADER_TOKENS = {
+    "item", "itemno", "itemnumber", "itemnum", "item", "lineitem", "line",
+    "lineno", "linenumber", "lineitemno", "findno", "findnumber", "no", "pos",
+    "position",
+}
+
+
+def _bom_item_col(rows, col_field, hrow):
+    """The line-item (number) column letter of a BOM table: a canonical "Item"
+    field, else a column headed Item/Line/No./Pos, else the leftmost column of
+    consecutive integers. Returns None if none is found."""
+    for c, f in col_field.items():
+        if f == "Item":
+            return c
+    header = rows.get(hrow, {})
+    for c in sorted(header, key=_col_index):
+        if _norm_header(header.get(c) or "") in _ITEM_HEADER_TOKENS:
+            return c
+    data = _table_data_rownums(rows, col_field, hrow)
+    cols = sorted({c for rn in rows for c in rows[rn]} | set(col_field),
+                  key=_col_index)
+    seq = _detect_seq_cols(rows, data, cols)
+    return min(seq, key=_col_index) if seq else None
+
+
 def _bom_parts_from_table(rows, col_field, hrow) -> dict:
-    """One BOM table -> {base_pn_upper: {base, rev, qty, desc}}, first
-    occurrence of each part winning (title-block / approval rows excluded)."""
+    """One BOM table -> {base_pn_upper: {base, rev, qty, desc, item}}, first
+    occurrence of each part winning (title-block / approval rows excluded).
+    ``item`` is the line-item number the part sits on."""
     out = {}
     pn_c = next((c for c, f in col_field.items() if f == "Part Number"), None)
     if pn_c is None:
         return out
     qty_c = next((c for c, f in col_field.items() if f == "Qty"), None)
     desc_c = next((c for c, f in col_field.items() if f == "Description"), None)
+    item_c = _bom_item_col(rows, col_field, hrow)
     for rn in _table_data_rownums(rows, col_field, hrow):
         pn = (rows[rn].get(pn_c) or "").strip()
         if not pn:
@@ -5014,6 +5042,7 @@ def _bom_parts_from_table(rows, col_field, hrow) -> dict:
             "base": base, "rev": rev,
             "qty": _norm_bom_qty(rows[rn].get(qty_c) if qty_c else ""),
             "desc": (rows[rn].get(desc_c) or "").strip() if desc_c else "",
+            "item": (rows[rn].get(item_c) or "").strip() if item_c else "",
         }
     return out
 
@@ -5085,11 +5114,13 @@ def _diff_part_dicts(old: dict, new: dict, config=None) -> list:
         a, b = old.get(key), new.get(key)
         if a and not b:
             removed.append({**pre,
+                "item": a.get("item", ""),
                 "part": a["base"], "change": "Removed", "old_qty": a["qty"],
                 "new_qty": "", "old_rev": a["rev"], "new_rev": "",
                 "desc": a["desc"]})
         elif b and not a:
             added.append({**pre,
+                "item": b.get("item", ""),
                 "part": b["base"], "change": "Added", "old_qty": "",
                 "new_qty": b["qty"], "old_rev": "", "new_rev": b["rev"],
                 "desc": b["desc"]})
@@ -5101,7 +5132,8 @@ def _diff_part_dicts(old: dict, new: dict, config=None) -> list:
                 chg.append("REV changed")
             if not chg:
                 continue
-            row = {**pre, "part": b["base"], "change": " + ".join(chg),
+            row = {**pre, "item": b.get("item", "") or a.get("item", ""),
+                   "part": b["base"], "change": " + ".join(chg),
                    "old_qty": a["qty"], "new_qty": b["qty"],
                    "old_rev": a["rev"], "new_rev": b["rev"],
                    "desc": b["desc"] or a["desc"]}
@@ -5183,10 +5215,10 @@ def export_bom_diff(old_path, new_path, out_path) -> tuple:
     """Write the BOM revision comparison to an .xlsx. Returns
     (out_path, rows, counts) where counts is {added, removed, qty, rev}."""
     rows = diff_boms(old_path, new_path)
-    headers = ["Part Number", "Change", "Old Qty", "New Qty",
+    headers = ["Item", "Part Number", "Change", "Old Qty", "New Qty",
                "Old REV", "New REV", "Description"]
-    keys = ["part", "change", "old_qty", "new_qty", "old_rev", "new_rev",
-            "desc"]
+    keys = ["item", "part", "change", "old_qty", "new_qty", "old_rev",
+            "new_rev", "desc"]
     data = [[r.get(k, "") for k in keys] for r in rows]
     _fname, sheet_name = bom_diff_titles(old_path, new_path)
     write_simple_xlsx(out_path, headers, data, sheet_name=sheet_name,
@@ -5216,10 +5248,10 @@ def export_bom_config_diff(old_path, new_path, out_path) -> tuple:
         return path, rows, counts
 
     rows = diff_bom_configs(old_path, new_path)
-    headers = ["Configuration", "Part Number", "Change", "Old Qty", "New Qty",
-               "Old REV", "New REV", "Description"]
-    keys = ["config", "part", "change", "old_qty", "new_qty", "old_rev",
-            "new_rev", "desc"]
+    headers = ["Configuration", "Item", "Part Number", "Change", "Old Qty",
+               "New Qty", "Old REV", "New REV", "Description"]
+    keys = ["config", "item", "part", "change", "old_qty", "new_qty",
+            "old_rev", "new_rev", "desc"]
     data = [[r.get(k, "") for k in keys] for r in rows]
     _fname, sheet_name = bom_diff_titles(old_path, new_path)
     write_simple_xlsx(out_path, headers, data, sheet_name=sheet_name,
@@ -5374,30 +5406,33 @@ def diff_visio_sheet_boms(old_path, new_path) -> list:
             a, b = o.get(key), n.get(key)
             if a and not b:
                 removed.append({
-                    "cable": cid, "part": a["pn"] or a["desc"],
+                    "cable": cid, "item": a.get("item", ""),
+                    "part": a["pn"] or a["desc"],
                     "desc": a["desc"], "change": "Removed",
                     "old_qty": a["qty"], "new_qty": ""})
             elif b and not a:
                 added.append({
-                    "cable": cid, "part": b["pn"] or b["desc"],
+                    "cable": cid, "item": b.get("item", ""),
+                    "part": b["pn"] or b["desc"],
                     "desc": b["desc"], "change": "Added",
                     "old_qty": "", "new_qty": b["qty"]})
             elif a["qty"] != b["qty"]:
                 qtyc.append({
-                    "cable": cid, "part": b["pn"] or b["desc"],
+                    "cable": cid, "item": b.get("item", "") or a.get("item", ""),
+                    "part": b["pn"] or b["desc"],
                     "desc": b["desc"] or a["desc"], "change": "Qty changed",
                     "old_qty": a["qty"], "new_qty": b["qty"]})
         for bucket in (added, removed, qtyc):
             bucket.sort(key=lambda r: _natural_key(r["part"]))
         if whole_sheet_added:
             results.append({
-                "cable": cid, "part": "", "change": "Cable added",
+                "cable": cid, "item": "", "part": "", "change": "Cable added",
                 "desc": f"Entire cable added ({len(added)} part(s))",
                 "old_qty": "", "new_qty": ""})
             results += added
         elif whole_sheet_removed:
             results.append({
-                "cable": cid, "part": "", "change": "Cable removed",
+                "cable": cid, "item": "", "part": "", "change": "Cable removed",
                 "desc": f"Entire cable removed ({len(removed)} part(s))",
                 "old_qty": "", "new_qty": ""})
             results += removed
@@ -5408,7 +5443,8 @@ def diff_visio_sheet_boms(old_path, new_path) -> list:
             desc_rows = []
             if (od or nd) and od != nd:
                 desc_rows.append({
-                    "cable": cid, "part": "", "change": "Description changed",
+                    "cable": cid, "item": "", "part": "",
+                    "change": "Description changed",
                     "desc": f'"{od}" → "{nd}"',
                     "old_qty": "", "new_qty": ""})
             results += desc_rows + added + removed + qtyc
@@ -5455,9 +5491,9 @@ def export_visio_sheet_bom_diff(old_path, new_path, out_path) -> tuple:
     (out_path, rows, counts) where counts is {added, removed, qty,
     cables_added, cables_removed, cables}."""
     rows = diff_visio_sheet_boms(old_path, new_path)
-    headers = ["Cable", "Part Number", "Description", "Change",
+    headers = ["Cable", "Item", "Part Number", "Description", "Change",
                "Old Qty", "New Qty"]
-    keys = ["cable", "part", "desc", "change", "old_qty", "new_qty"]
+    keys = ["cable", "item", "part", "desc", "change", "old_qty", "new_qty"]
     data = [[r.get(k, "") for k in keys] for r in rows]
     _fname, sheet_name = visio_sheet_diff_titles(old_path, new_path)
     write_simple_xlsx(out_path, headers, data, sheet_name=sheet_name,

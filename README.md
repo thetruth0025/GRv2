@@ -229,8 +229,8 @@ revision change shows as a *change*, not a remove + add. It reports:
   and carries a REV on the part number (e.g. `DES01963-01 REVA`), Old REV → New
   REV.
 
-Output columns: **Part Number · Change · Old Qty · New Qty · Old REV · New REV ·
-Description**, with a bold colored header; every cell is centered and the empty
+Output columns: **Item · Part Number · Change · Old Qty · New Qty · Old REV ·
+New REV · Description** (Item is the line-item number the change happened at), with a bold colored header; every cell is centered and the empty
 "unused" cells of a populated row are greyed out. Title-block / approval rows
 are ignored. The older/newer revision is pre-selected from the REV in each file
 name; you can swap them or Browse for a file. The output file name and sheet
@@ -264,8 +264,8 @@ sheet's parts. A change to the **cable description** at the top of a sheet (the
 title text above the sheet-name and *Length:* boxes) is reported as
 **Description changed**, showing the old → new text.
 
-Output columns: **Cable · Part Number · Description · Change · Old Qty · New
-Qty**, with a bold colored header, grouped by cable. The output name carries
+Output columns: **Cable · Item · Part Number · Description · Change · Old Qty ·
+New Qty**, with a bold colored header, grouped by cable. The output name carries
 the drawing number and revisions (e.g. `CBL00040-01 CABLE BOM REVC vs
 REVD.xlsx`).
 
