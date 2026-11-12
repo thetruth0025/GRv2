@@ -230,11 +230,22 @@ revision change shows as a *change*, not a remove + add. It reports:
   REV.
 
 Output columns: **Part Number · Change · Old Qty · New Qty · Old REV · New REV ·
-Description**, with a bold colored header. Title-block / approval rows are
-ignored. The older/newer revision is pre-selected from the REV in each file
+Description**, with a bold colored header; every cell is centered and the empty
+"unused" cells of a populated row are greyed out. Title-block / approval rows
+are ignored. The older/newer revision is pre-selected from the REV in each file
 name; you can swap them or Browse for a file. The output file name and sheet
 name carry the assembly number and the two revisions (e.g. `ASY00798-01 BOM
-REVA vs REVB.xlsx`), so there's no renaming to do.
+REVA vs REVB.xlsx`), so there's no renaming to do. **Numeric revisions**
+(`REV9`, `REV10`, …) are supported and kept as-is — they are no longer reduced
+to `REV-`.
+
+**Multiple configurations.** When an Excel assembly BOM holds a separate sheet
+for each configuration (e.g. `ASY00798-01`, `ASY00798-02`, …), the two files
+are compared **configuration by configuration** — each sheet is matched by name
+and compared only against the same configuration in the other revision — and a
+leading **Configuration** column groups the result. A configuration present in
+only one revision has all its parts reported as Added/Removed. A single-sheet
+BOM uses the plain layout above (no Configuration column).
 
 #### Cable drawings — per-sheet comparison
 

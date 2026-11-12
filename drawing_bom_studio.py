@@ -49,7 +49,7 @@ Requirements:
 
 from __future__ import annotations
 
-__version__ = "2.48.0"
+__version__ = "2.49.0"
 
 import argparse
 import datetime
@@ -232,8 +232,10 @@ def _is_text_part(name: str) -> bool:
 #     next to a separate box labelled "REV" (a typical title block).
 # We read the current letter from the file name and bump it to the next one.
 
-# "REV" + optional space/dash/underscore + a single letter, not part of a word.
-_FILENAME_REV_RE = re.compile(r"(?i)(REV)([ _-]?)([A-Za-z])(?![A-Za-z])")
+# "REV" + optional space/dash/underscore + a single letter OR a number
+# (REVA, REV9, REV10), not part of a longer word ("REVISION" must not match).
+_FILENAME_REV_RE = re.compile(
+    r"(?i)(?<![A-Za-z])(REV)([ _-]?)([A-Za-z]|\d{1,3})(?![A-Za-z0-9])")
 # "REV-" (a dash-revision: no revision issued yet). The dash is the revision
 # value, so it must NOT be followed by a letter/digit (that would be "REV-A",
 # handled by the letter pattern above). Its next revision is A.
@@ -247,6 +249,15 @@ def next_revision_letter(letter: str) -> Optional[str]:
     if idx < 0 or idx >= 25:
         return None
     return string.ascii_uppercase[idx + 1]
+
+
+def next_revision_value(val: str) -> Optional[str]:
+    """The next revision after ``val``: a number bumps numerically (9->10), a
+    letter bumps alphabetically (A->B, None past Z)."""
+    v = (val or "").strip()
+    if v.isdigit():
+        return str(int(v) + 1)
+    return next_revision_letter(v)
 
 
 def revision_output_path(in_path: str | os.PathLike):
@@ -265,7 +276,7 @@ def revision_output_path(in_path: str | os.PathLike):
     if match:
         m = match[-1]  # last occurrence is the revision marker
         old = m.group(3).upper()
-        nxt = next_revision_letter(old)
+        nxt = next_revision_value(old)
         if nxt is None:
             return None, old, None, "at_z"
         new_stem = p.stem[: m.start(3)] + nxt + p.stem[m.end(3):]
@@ -4982,10 +4993,35 @@ def _norm_bom_qty(q) -> str:
         return q
 
 
+def _bom_parts_from_table(rows, col_field, hrow) -> dict:
+    """One BOM table -> {base_pn_upper: {base, rev, qty, desc}}, first
+    occurrence of each part winning (title-block / approval rows excluded)."""
+    out = {}
+    pn_c = next((c for c, f in col_field.items() if f == "Part Number"), None)
+    if pn_c is None:
+        return out
+    qty_c = next((c for c, f in col_field.items() if f == "Qty"), None)
+    desc_c = next((c for c, f in col_field.items() if f == "Description"), None)
+    for rn in _table_data_rownums(rows, col_field, hrow):
+        pn = (rows[rn].get(pn_c) or "").strip()
+        if not pn:
+            continue
+        base, rev = _parse_pn_rev(pn)
+        key = base.upper()
+        if key in out:
+            continue  # first occurrence wins
+        out[key] = {
+            "base": base, "rev": rev,
+            "qty": _norm_bom_qty(rows[rn].get(qty_c) if qty_c else ""),
+            "desc": (rows[rn].get(desc_c) or "").strip() if desc_c else "",
+        }
+    return out
+
+
 def read_bom_parts(path) -> dict:
     """Read a BOM (.xlsx or .vsdx) into {base_pn_upper: {base, rev, qty, desc}}
     -- one entry per part in the parts list (title block / approval rows are
-    excluded). Works across every BOM sheet / embedded table in the file."""
+    excluded). Flattens every BOM sheet / embedded table into one dict."""
     out = {}
     fmt = detect_format(path)
     try:
@@ -4994,26 +5030,8 @@ def read_bom_parts(path) -> dict:
         return out
 
     def add(rows, col_field, hrow):
-        pn_c = next((c for c, f in col_field.items() if f == "Part Number"),
-                    None)
-        if pn_c is None:
-            return
-        qty_c = next((c for c, f in col_field.items() if f == "Qty"), None)
-        desc_c = next((c for c, f in col_field.items()
-                       if f == "Description"), None)
-        for rn in _table_data_rownums(rows, col_field, hrow):
-            pn = (rows[rn].get(pn_c) or "").strip()
-            if not pn:
-                continue
-            base, rev = _parse_pn_rev(pn)
-            key = base.upper()
-            if key in out:
-                continue  # first occurrence wins
-            out[key] = {
-                "base": base, "rev": rev,
-                "qty": _norm_bom_qty(rows[rn].get(qty_c) if qty_c else ""),
-                "desc": (rows[rn].get(desc_c) or "").strip() if desc_c else "",
-            }
+        for k, v in _bom_parts_from_table(rows, col_field, hrow).items():
+            out.setdefault(k, v)  # first occurrence wins across sheets
 
     with z:
         if fmt == "xlsx":
@@ -5030,22 +5048,48 @@ def read_bom_parts(path) -> dict:
     return out
 
 
-def diff_boms(old_path, new_path) -> list:
-    """Compare two BOM revisions. Returns a list of change rows:
-    {part, change, old_qty, new_qty, old_rev, new_rev, desc}, ordered
-    Added, Removed, Qty changed, REV changed."""
-    old = read_bom_parts(old_path)
-    new = read_bom_parts(new_path)
+def read_excel_bom_configs(path) -> dict:
+    """{config_name: parts_dict} for an .xlsx assembly BOM: one entry per BOM
+    sheet, so each configuration (ASYxxxxx-01, -02, ...) is kept separate. The
+    config name is the sheet name."""
+    out = {}
+    if detect_format(path) != "xlsx":
+        return out
+    try:
+        z = zipfile.ZipFile(path)
+    except (zipfile.BadZipFile, OSError):
+        return out
+    with z:
+        shared = _read_shared_strings(z)
+        for sid, nm in excel_bom_sheets(path):
+            tbl = _excel_bom_table(z, sid, shared)
+            if not tbl:
+                continue
+            parts = _bom_parts_from_table(*tbl)
+            if not parts:
+                continue
+            config = (nm or "").strip() or sid
+            bucket = out.setdefault(config, {})
+            for k, v in parts.items():
+                bucket.setdefault(k, v)
+    return out
+
+
+def _diff_part_dicts(old: dict, new: dict, config=None) -> list:
+    """Compare two {base_pn: {...}} dicts. Returns change rows ordered Added,
+    Removed, Qty changed, REV changed. When ``config`` is given it is added to
+    every row as a 'config' field."""
     added, removed, qtyc, revc = [], [], [], []
+    pre = {"config": config} if config is not None else {}
     for key in set(old) | set(new):
         a, b = old.get(key), new.get(key)
         if a and not b:
-            removed.append({
+            removed.append({**pre,
                 "part": a["base"], "change": "Removed", "old_qty": a["qty"],
                 "new_qty": "", "old_rev": a["rev"], "new_rev": "",
                 "desc": a["desc"]})
         elif b and not a:
-            added.append({
+            added.append({**pre,
                 "part": b["base"], "change": "Added", "old_qty": "",
                 "new_qty": b["qty"], "old_rev": "", "new_rev": b["rev"],
                 "desc": b["desc"]})
@@ -5057,7 +5101,7 @@ def diff_boms(old_path, new_path) -> list:
                 chg.append("REV changed")
             if not chg:
                 continue
-            row = {"part": b["base"], "change": " + ".join(chg),
+            row = {**pre, "part": b["base"], "change": " + ".join(chg),
                    "old_qty": a["qty"], "new_qty": b["qty"],
                    "old_rev": a["rev"], "new_rev": b["rev"],
                    "desc": b["desc"] or a["desc"]}
@@ -5065,6 +5109,28 @@ def diff_boms(old_path, new_path) -> list:
     for bucket in (added, removed, qtyc, revc):
         bucket.sort(key=lambda r: _natural_key(r["part"]))
     return added + removed + qtyc + revc
+
+
+def diff_boms(old_path, new_path) -> list:
+    """Compare two BOM revisions (all parts flattened). Returns a list of change
+    rows {part, change, old_qty, new_qty, old_rev, new_rev, desc}, ordered
+    Added, Removed, Qty changed, REV changed."""
+    return _diff_part_dicts(read_bom_parts(old_path), read_bom_parts(new_path))
+
+
+def diff_bom_configs(old_path, new_path) -> list:
+    """Compare two assembly-BOM revisions configuration by configuration: each
+    BOM sheet (ASYxxxxx-01, -02, ...) is matched by name and compared only
+    against the same configuration in the other revision. Rows carry a 'config'
+    field; a configuration present in only one revision has all its parts
+    reported as Added/Removed."""
+    old = read_excel_bom_configs(old_path)
+    new = read_excel_bom_configs(new_path)
+    results = []
+    for config in sorted(set(old) | set(new), key=_natural_key):
+        results += _diff_part_dicts(old.get(config, {}), new.get(config, {}),
+                                    config=config)
+    return results
 
 
 def _filename_rev_letter(path) -> str:
@@ -5130,6 +5196,40 @@ def export_bom_diff(old_path, new_path, out_path) -> tuple:
         "removed": sum(1 for r in rows if r["change"] == "Removed"),
         "qty": sum(1 for r in rows if "Qty changed" in r["change"]),
         "rev": sum(1 for r in rows if "REV changed" in r["change"]),
+    }
+    return Path(out_path), len(rows), counts
+
+
+def export_bom_config_diff(old_path, new_path, out_path) -> tuple:
+    """Write a configuration-aware Excel BOM comparison. When the assembly BOM
+    has more than one configuration sheet (ASYxxxxx-01, -02, ...), each
+    configuration is compared only against the same configuration in the other
+    revision, and a "Configuration" column groups the result. With a single
+    configuration it falls back to the flat whole-BOM comparison. Returns
+    (out_path, rows, counts) where counts is {added, removed, qty, rev,
+    configs}."""
+    n_configs = len(set(read_excel_bom_configs(old_path))
+                    | set(read_excel_bom_configs(new_path)))
+    if n_configs <= 1:
+        path, rows, counts = export_bom_diff(old_path, new_path, out_path)
+        counts["configs"] = n_configs
+        return path, rows, counts
+
+    rows = diff_bom_configs(old_path, new_path)
+    headers = ["Configuration", "Part Number", "Change", "Old Qty", "New Qty",
+               "Old REV", "New REV", "Description"]
+    keys = ["config", "part", "change", "old_qty", "new_qty", "old_rev",
+            "new_rev", "desc"]
+    data = [[r.get(k, "") for k in keys] for r in rows]
+    _fname, sheet_name = bom_diff_titles(old_path, new_path)
+    write_simple_xlsx(out_path, headers, data, sheet_name=sheet_name,
+                      center=True, grey_empty=True)
+    counts = {
+        "added": sum(1 for r in rows if r["change"] == "Added"),
+        "removed": sum(1 for r in rows if r["change"] == "Removed"),
+        "qty": sum(1 for r in rows if "Qty changed" in r["change"]),
+        "rev": sum(1 for r in rows if "REV changed" in r["change"]),
+        "configs": n_configs,
     }
     return Path(out_path), len(rows), counts
 
@@ -5428,7 +5528,7 @@ def _revision_near_label(items) -> str:
         if x is None or y is None:
             continue
         st = (t or "").strip()
-        if _is_rev_label(st) or not re.fullmatch(r"[A-Za-z0-9]{1,2}|-", st):
+        if _is_rev_label(st) or not re.fullmatch(r"[A-Za-z]{1,2}|\d{1,3}|-", st):
             continue
         for lx, ly in labels:
             d = (x - lx) ** 2 + (y - ly) ** 2
@@ -10591,16 +10691,19 @@ def launch_gui() -> int:
         # -- compare two BOM revisions -------------------------------------
         @staticmethod
         def _rev_sort_key(path):
-            """Order files by the revision letter in the name (REV- first)."""
+            """Order files by the revision in the name (REV- first, then
+            letters A..Z, then numbers 1, 2, ... 9, 10 in numeric order)."""
             try:
                 _op, old, _new, _st = revision_output_path(path)
             except Exception:  # noqa: BLE001
                 old = None
             if old == "-":
-                return 0
+                return (0, 0)
+            if old and old.isdigit():
+                return (2, int(old))
             if old and len(old) == 1 and old.isalpha():
-                return ord(old.upper()) - 64
-            return 99
+                return (1, ord(old.upper()))
+            return (3, 0)
 
         def open_compare_boms(self):
             pal = self.palette
@@ -10617,8 +10720,9 @@ def launch_gui() -> int:
                 win, wraplength=520, justify="left",
                 text="Choose the older and newer revision of the same BOM. "
                 "Pick from the loaded files, or Browse for a file.\n"
-                "Two Visio cable drawings are compared sheet by sheet "
-                "(each sheet's bottom BOM table).").pack(
+                "Two Visio cable drawings are compared sheet by sheet; two "
+                "Excel BOMs with multiple configuration sheets are compared "
+                "configuration by configuration.").pack(
                 fill="x", padx=14, pady=(12, 8))
 
             state = {"old": tk.StringVar(), "new": tk.StringVar()}
@@ -10666,10 +10770,12 @@ def launch_gui() -> int:
                 if o == n:
                     status.configure(text="Pick two different files.")
                     return
-                # Two Visio cable drawings -> per-sheet BOM comparison;
-                # otherwise the flat (whole-BOM) comparison.
+                # Two Visio cable drawings -> per-sheet comparison; two Excel
+                # files -> per-configuration comparison; otherwise flat.
                 per_sheet = (detect_format(o) == "vsdx"
                              and detect_format(n) == "vsdx")
+                both_xlsx = (detect_format(o) == "xlsx"
+                             and detect_format(n) == "xlsx")
                 if per_sheet:
                     default_name = visio_sheet_diff_titles(o, n)[0]
                 else:
@@ -10684,6 +10790,9 @@ def launch_gui() -> int:
                 try:
                     if per_sheet:
                         path, rows, counts = export_visio_sheet_bom_diff(
+                            o, n, out)
+                    elif both_xlsx:
+                        path, rows, counts = export_bom_config_diff(
                             o, n, out)
                     else:
                         path, rows, counts = export_bom_diff(o, n, out)
@@ -10705,6 +10814,9 @@ def launch_gui() -> int:
                     summary = (f"{counts['added']} added, {counts['removed']} "
                                f"removed, {counts['qty']} qty changed, "
                                f"{counts['rev']} REV changed")
+                    if counts.get("configs", 0) > 1:
+                        summary += (f" across {counts['configs']} "
+                                    "configuration(s)")
                 self.compare_status.configure(text=f"{summary} → {path.name}")
                 self.log(f"BOM comparison: {summary} -> {path.name}")
                 win.destroy()
