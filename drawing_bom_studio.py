@@ -49,7 +49,7 @@ Requirements:
 
 from __future__ import annotations
 
-__version__ = "2.51.0"
+__version__ = "2.52.0"
 
 import argparse
 import datetime
@@ -9011,10 +9011,9 @@ def launch_gui() -> int:
                 pass
 
         def _wizard_next(self):
-            if self.step == 1 and not self.files:
-                messagebox.showinfo(
-                    "Add files", "Add at least one file to continue.")
-                return
+            # Files aren't required to move on -- the Parts-tab tools (compare,
+            # cable labels, cable BOMs) can Browse for their own files, and the
+            # main Run step warns separately if nothing is loaded.
             self.show_step(self.step + 1)
 
         def _wizard_back(self):
@@ -10658,10 +10657,12 @@ def launch_gui() -> int:
         def open_extract_labels(self):
             vsdx = [f for f in self.files if detect_format(f) == "vsdx"]
             if not vsdx:
-                messagebox.showinfo(
-                    "Cable labels",
-                    "Add at least one Visio (.vsdx) cable drawing first.")
-                return
+                picked = filedialog.askopenfilenames(
+                    title="Choose Visio cable drawing(s)",
+                    filetypes=[("Visio drawing", "*.vsdx")])
+                vsdx = [p for p in picked if detect_format(p) == "vsdx"]
+                if not vsdx:
+                    return
             initdir = self.out_dir or str(Path(vsdx[0]).parent)
             default = ("Cable_Labels.xlsx" if len(vsdx) > 1
                        else f"{Path(vsdx[0]).stem}_labels.xlsx")
@@ -10697,10 +10698,12 @@ def launch_gui() -> int:
         def open_extract_cable_boms(self):
             vsdx = [f for f in self.files if detect_format(f) == "vsdx"]
             if not vsdx:
-                messagebox.showinfo(
-                    "Cable BOMs",
-                    "Add at least one Visio (.vsdx) cable drawing first.")
-                return
+                picked = filedialog.askopenfilenames(
+                    title="Choose Visio cable drawing(s)",
+                    filetypes=[("Visio drawing", "*.vsdx")])
+                vsdx = [p for p in picked if detect_format(p) == "vsdx"]
+                if not vsdx:
+                    return
             initdir = self.out_dir or str(Path(vsdx[0]).parent)
             default = ("Cable_BOMs.xlsx" if len(vsdx) > 1
                        else f"{Path(vsdx[0]).stem}_BOMs.xlsx")
