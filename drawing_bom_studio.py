@@ -49,7 +49,7 @@ Requirements:
 
 from __future__ import annotations
 
-__version__ = "2.50.0"
+__version__ = "2.51.0"
 
 import argparse
 import datetime
@@ -4956,6 +4956,92 @@ def export_cable_labels(paths, out_path) -> tuple:
     return Path(out_path), len(all_rows), len(files_with)
 
 
+def extract_cable_boms(path) -> list:
+    """Every part line of every individual cable BOM in a Visio cable drawing.
+    Returns a list of {cable, item, description, part, manufacturer, qty, unit}
+    -- one row per BOM line, cable sheets only, in sheet order. A "-BOM"
+    continuation sheet's lines are grouped under its base cable."""
+    out = []
+    try:
+        z = zipfile.ZipFile(path)
+    except (zipfile.BadZipFile, OSError):
+        return out
+    drawing = _visio_drawing_name(path)
+
+    def val(row, c):
+        return (row.get(c) or "").strip() if c else ""
+
+    with z:
+        for member, sheet in visio_parts_sheets(path):
+            name = (sheet or "").strip()
+            # Only individual cable sheets (P####/R####/C####/W####); the
+            # specification / title / frame sheets are skipped.
+            if name and not _is_cable_sheet_name(name):
+                continue
+            info = _embedded_bom_info(z.read(member))
+            if not info:
+                continue
+            rows, col_field, hrow = (info["rows"], info["col_field"],
+                                     info["header_row"])
+            field_col = {}
+            for c, f in col_field.items():
+                field_col.setdefault(f, c)  # first column for each field
+            item_c = field_col.get("Item")
+            desc_c = field_col.get("Description")
+            pn_c = field_col.get("Part Number")
+            mfg_c = field_col.get("Manufacturer")
+            unit_c = field_col.get("Unit")
+            qty_c = _bom_qty_col(col_field)
+            # A "-BOM" continuation sheet's parts belong to the base cable.
+            base = _BOM_SHEET_SUFFIX_RE.sub("", name).strip() if name else name
+            cable = (f"{drawing}-{base}" if drawing and base
+                     else (base or member))
+            for rn in _table_data_rownums(rows, col_field, hrow):
+                row = rows.get(rn, {})
+                pn = val(row, pn_c)
+                desc = val(row, desc_c)
+                if not pn and not desc:
+                    continue
+                out.append({
+                    "cable": cable,
+                    "item": val(row, item_c),
+                    "description": desc,
+                    "part": pn,
+                    "manufacturer": val(row, mfg_c),
+                    "qty": val(row, qty_c),
+                    "unit": val(row, unit_c),
+                })
+    return out
+
+
+def export_cable_boms(paths, out_path) -> tuple:
+    """Extract every cable BOM from one or more .vsdx cable drawings to an
+    .xlsx. Columns: Cable Name, Item Number, Part Description, Part Number,
+    Manufacturer, Quantity, Unit of Measure. Returns (out_path, row_count,
+    file_count); a File column is added only when more than one file
+    contributes rows."""
+    all_rows = []
+    files_with = set()
+    for p in paths:
+        rows = extract_cable_boms(p)
+        if rows:
+            files_with.add(Path(p).name)
+        for r in rows:
+            r["file"] = Path(p).name
+        all_rows.extend(rows)
+    multi = len(files_with) > 1
+    headers, cols = [], []
+    if multi:
+        headers.append("File"); cols.append("file")
+    headers += ["Cable Name", "Item Number", "Part Description", "Part Number",
+                "Manufacturer", "Quantity", "Unit of Measure"]
+    cols += ["cable", "item", "description", "part", "manufacturer", "qty",
+             "unit"]
+    data = [[r.get(c, "") for c in cols] for r in all_rows]
+    write_simple_xlsx(out_path, headers, data, sheet_name="Cable BOMs")
+    return Path(out_path), len(all_rows), len(files_with)
+
+
 # ---------------------------------------------------------------------------
 # Compare two revisions of a BOM
 # ---------------------------------------------------------------------------
@@ -8119,6 +8205,24 @@ def launch_gui() -> int:
             self.labels_status = ttk.Label(lblf, text="")
             self.labels_status.pack(anchor="w", padx=10, pady=(0, 6))
 
+            bomf = ttk.LabelFrame(
+                tab_parts, text="Extract cable BOMs (Visio) → Excel")
+            bomf.pack(fill="x", padx=8, pady=(0, 8))
+            ttk.Label(
+                bomf, wraplength=900, justify="left",
+                text="Export every individual cable's bill of materials from "
+                "the loaded Visio drawing(s) to one Excel file — columns for "
+                "Cable Name, Item Number, Part Description, Part Number, "
+                "Manufacturer, Quantity and Unit of Measure.").pack(
+                fill="x", padx=8, pady=(8, 2))
+            bom_row = ttk.Frame(bomf)
+            bom_row.pack(fill="x", padx=8, pady=(0, 6))
+            self._rbtn(bom_row, "Extract cable BOMs...",
+                       self.open_extract_cable_boms, kind="green").pack(
+                side="left")
+            self.cable_bom_status = ttk.Label(bomf, text="")
+            self.cable_bom_status.pack(anchor="w", padx=10, pady=(0, 6))
+
             cmpf = ttk.LabelFrame(
                 tab_parts, text="Compare two BOM revisions → Excel")
             cmpf.pack(fill="x", padx=8, pady=(0, 8))
@@ -10589,6 +10693,45 @@ def launch_gui() -> int:
                      f"file(s) -> {path.name}")
             self._open_path(str(path))
 
+        # -- extract cable BOMs --------------------------------------------
+        def open_extract_cable_boms(self):
+            vsdx = [f for f in self.files if detect_format(f) == "vsdx"]
+            if not vsdx:
+                messagebox.showinfo(
+                    "Cable BOMs",
+                    "Add at least one Visio (.vsdx) cable drawing first.")
+                return
+            initdir = self.out_dir or str(Path(vsdx[0]).parent)
+            default = ("Cable_BOMs.xlsx" if len(vsdx) > 1
+                       else f"{Path(vsdx[0]).stem}_BOMs.xlsx")
+            out = filedialog.asksaveasfilename(
+                title="Save cable BOMs as", defaultextension=".xlsx",
+                initialdir=initdir, initialfile=default,
+                filetypes=[("Excel workbook", "*.xlsx")])
+            if not out:
+                return
+            try:
+                path, rows, nfiles = export_cable_boms(vsdx, out)
+            except Exception as exc:  # noqa: BLE001
+                messagebox.showerror(
+                    "Cable BOMs", f"Couldn't extract cable BOMs:\n{exc}")
+                return
+            if rows == 0:
+                self.cable_bom_status.configure(text="No cable BOMs found.")
+                self.log("Cable BOMs: none found (no cable-sheet BOM tables "
+                         "in the selected file(s)).")
+                messagebox.showinfo(
+                    "Cable BOMs",
+                    "No cable BOMs were found. This works on Visio cable "
+                    "drawings whose cable sheets (P####, R####, C####, W####) "
+                    "carry a BOM table.")
+                return
+            self.cable_bom_status.configure(
+                text=f"{rows} line(s) from {nfiles} file(s) → {path.name}")
+            self.log(f"Cable BOMs: {rows} line(s) from {nfiles} "
+                     f"file(s) -> {path.name}")
+            self._open_path(str(path))
+
         # -- split sheets into bundled PDFs --------------------------------
         def open_split_sheets(self):
             pal = self.palette
@@ -11030,6 +11173,7 @@ def launch_gui() -> int:
             self.remove_status.configure(text="")
             self.add_status.configure(text="")
             self.labels_status.configure(text="")
+            self.cable_bom_status.configure(text="")
             self.compare_status.configure(text="")
             self.split_status.configure(text="")
             self._clear_out_dir()

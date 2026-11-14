@@ -216,6 +216,18 @@ and a **Label Type** column when any caption carries a "Label Type: …"). The
 header row is bold and colored. Sheets without labels, and the
 specification/legend sheets, are skipped.
 
+### Extract cable BOMs (Visio → Excel)
+
+On the **Parts** tab, **Extract cable BOMs…** pulls the bill of materials from
+every individual cable sheet of the loaded Visio drawing(s) into one Excel
+file. Each line of each cable's BOM becomes a row with columns **Cable Name ·
+Item Number · Part Description · Part Number · Manufacturer · Quantity · Unit of
+Measure**. The cable name is the drawing number joined to the sheet id (e.g.
+`CBL00040-01-P0001`), and a `-BOM` continuation sheet's lines are grouped under
+its base cable. A leading **File** column is added when several drawings are
+exported at once. Only cable sheets (P####, R####, C####, W####) are read; the
+specification / title / frame sheets are skipped.
+
 ### Compare two BOM revisions (→ Excel)
 
 On the **Parts** tab, **Compare BOM revisions…** loads two revisions of the
