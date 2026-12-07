@@ -275,7 +275,9 @@ class BatchTests(unittest.TestCase):
         service = LookupService(clients=[stub], cache=None)
         parts = [{'row': i, 'mpn': 'MPN%03d' % i, 'quantity': 1} for i in range(5)]
         service.lookup_parts(parts)
-        self.assertEqual([len(c) for c in stub.calls], [2, 2, 1])
+        self.assertEqual(sorted(len(c) for c in stub.calls), [1, 2, 2])
+        asked = sorted(mpn for call in stub.calls for mpn in call)
+        self.assertEqual(asked, sorted(p['mpn'] for p in parts))
 
     def test_a_failed_batch_marks_every_part_in_it_without_caching(self):
         class Boom:

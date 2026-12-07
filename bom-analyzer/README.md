@@ -269,6 +269,7 @@ the whole analysis, screened-out lines included, for scripting.
 | `--dmsms-status STATUS` | Narrow the form to given lifecycle statuses (repeatable) |
 | `--alternatives` | Ask Nexar what could replace each at-risk part, and fill in Suggested Replacement |
 | `--nexar-check` | Test the Nexar credentials on their own and print what the token endpoint said |
+| `--tls-check [HOST]` | Check that this machine can verify a supplier's HTTPS certificate, and say what to change when it cannot |
 | `--list-columns` | Show the detected headers and mapping, then exit |
 | `--mpn-column COL` | Force a column by header name or 0-based index (one flag per field) |
 | `--fail-on risk` | Exit non-zero when any line is flagged — for CI and scripts |
@@ -497,6 +498,48 @@ python3 bom.py my-bom.csv --lead-time lead-times.xlsx
 
 The same table is also a **Lead times** sheet inside the main `-o report.xlsx` workbook, so one
 export carries everything.
+
+### HTTPS behind a corporate proxy
+
+Most networks need nothing here. If every supplier lookup fails with something like
+
+```
+<urlopen error [SSL: CERTIFICATE_VERIFY_FAILED] certificate verify failed:
+missing authority key identifier>
+```
+
+then your network is inspecting HTTPS traffic. A proxy — Zscaler, Netskope, Palo Alto and the
+rest all do this — terminates each connection and re-signs it with your employer's own
+certificate authority, so what reaches this machine is not the supplier's certificate. Two things
+follow from that.
+
+**Your employer's root certificate has to be trusted here.** Export it to a `.pem` file and point
+`SUPPLIER_CA_BUNDLE` at it in `.env`. Ask IT for the file, or on Windows export it yourself from
+`certmgr.msc` under *Trusted Root Certification Authorities*. The standard `SSL_CERT_FILE`,
+`REQUESTS_CA_BUNDLE` and `CURL_CA_BUNDLE` variables are read too, so a machine already set up for
+`curl` or `pip` often needs nothing.
+
+**Python 3.13 is stricter than what came before.** Its default checks enforce parts of RFC 5280
+that earlier versions let through, and interception certificates frequently fail them — missing
+Authority Key Identifier is the usual one. A BOM that analyzed fine on Python 3.12 can stop
+working on 3.13 with the trust store unchanged. Where the certificate is genuinely trusted and is
+still rejected for non-compliance, `SSL_ALLOW_NONCOMPLIANT_CA=1` restores the pre-3.13 checks.
+
+That setting is narrower than it sounds and is **not** a way to skip verification: the chain is
+still built to a trusted root, the hostname must still match, and expiry still counts — only the
+stricter formatting rules are skipped. There is no setting anywhere in this tool that turns
+certificate verification off. These calls carry your API keys and return the prices you raise
+purchase orders against; an unverified connection is the wrong trade at any convenience.
+
+To see what this machine is doing, without running a BOM:
+
+```bash
+python3 bom.py --tls-check                 # tries DigiKey
+python3 bom.py --tls-check api.mouser.com  # or any supplier host
+```
+
+It prints the OpenSSL version, whether strict checking is on, which CA bundle is configured, and
+then either confirms the handshake or explains exactly what failed and what to change.
 
 ### Rate limits
 

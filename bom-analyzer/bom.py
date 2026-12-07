@@ -42,6 +42,8 @@ from bomlib.report import (  # noqa: E402
 from bomlib import dmsms as dmsms_module
 from bomlib import leadtime as leadtime_module
 from bomlib import nexar as nexar_module
+from bomlib import tls as tls_module
+from bomlib.http_client import HttpError, request_json
 from bomlib import report as report_module
 from bomlib.prepare import (
     DEFAULT_IGNORE_PREFIXES,
@@ -159,6 +161,11 @@ def build_parser():
              'NEXAR_CLIENT_SECRET in .env.',
     )
     obsolescence.add_argument(
+        '--tls-check', metavar='HOST', nargs='?', const='api.digikey.com',
+        help='Check that this machine can verify a supplier\'s HTTPS certificate, and say '
+             'what to do when it cannot. Useful behind a corporate proxy. Nothing else runs.',
+    )
+    obsolescence.add_argument(
         '--nexar-check', action='store_true',
         help='Test the Nexar credentials on their own and print exactly what the token '
              'endpoint said. Nothing else runs.',
@@ -197,6 +204,9 @@ def main(argv=None):
     args = build_parser().parse_args(argv)
     paint = Palette(_use_color(args))
     log = _make_logger(args.quiet)
+
+    if args.tls_check:
+        return check_tls(args.tls_check, paint)
 
     if args.nexar_check:
         return check_nexar(paint)
@@ -330,6 +340,66 @@ def main(argv=None):
             return code
 
     return check_exit(args.fail_on, summary)
+
+
+def check_tls(host, paint):
+    """Say whether this machine can verify a supplier's certificate, and why not.
+
+    Worth its own command because a TLS failure reaches a buyer as a red cell
+    on every line of a BOM, and the thing that has to change is on their
+    machine rather than in the tool.
+    """
+    report = tls_module.report()
+    print('OpenSSL:        %s' % report['opensslVersion'])
+    print('Strict X.509:   %s' % (
+        'on (Python 3.13 and later)' if report['strictByDefault'] else 'off'))
+    if report['caBundleVariable']:
+        state = 'found' if report['caBundleExists'] else paint('MISSING', 'red')
+        print('CA bundle:      %s=%s (%s)'
+              % (report['caBundleVariable'], report['caBundlePath'], state))
+    else:
+        print('CA bundle:      %s' % paint('(none configured)', 'dim'))
+        print('                using this machine\'s own trust store: %s'
+              % (report['defaultPaths']['cafile'] or report['defaultPaths']['capath']))
+    if report['relaxed']:
+        print('Strictness:     %s' % paint(
+            'relaxed by %s — chain, hostname and expiry still verified'
+            % tls_module.RELAX_VAR, 'yellow'))
+    print()
+
+    url = 'https://%s/' % str(host).strip().lstrip('https://').strip('/')
+    print('Connecting to %s…' % url)
+    try:
+        request_json(url, timeout=15, retries=0)
+    except HttpError as err:
+        message = str(err)
+        if 'certificate' in message.lower():
+            print(paint('The certificate did not verify.', 'red'))
+            print()
+            for sentence in _wrap_sentences(message):
+                print('  ' + sentence)
+            return EXIT_ERROR
+        if err.status:
+            # A 401 or 404 from a host that does not serve an unauthenticated
+            # GET still means the handshake succeeded, which is the question.
+            print(paint('The certificate verified.', 'green'),
+                  'The request itself returned: %s' % message)
+            return EXIT_OK
+        print(paint('Could not reach %s.' % host, 'yellow'), message)
+        print('  The connection failed before TLS, so this says nothing about the '
+              'certificate either way.')
+        return EXIT_ERROR
+    except Exception as err:
+        print(paint('Could not connect.', 'red'), err)
+        return EXIT_ERROR
+
+    print(paint('The certificate verified.', 'green'))
+    return EXIT_OK
+
+
+def _wrap_sentences(text, width=86):
+    import textwrap
+    return textwrap.wrap(text, width)
 
 
 def check_nexar(paint):

@@ -1,10 +1,14 @@
 """HTTP with the retry behaviour the supplier APIs need, on urllib."""
 
 import json
+import ssl
+import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+
+from . import tls
 
 
 class HttpError(Exception):
@@ -12,6 +16,27 @@ class HttpError(Exception):
         super().__init__(message)
         self.status = status
         self.body = body
+
+
+# One context for the process. Building it reads a CA bundle off disk, and
+# every supplier call would otherwise repeat that.
+_context = None
+_context_lock = threading.Lock()
+
+
+def ssl_context():
+    global _context
+    with _context_lock:
+        if _context is None:
+            _context = tls.build_context()
+        return _context
+
+
+def reset_ssl_context():
+    """Forget the cached context, so a changed environment is picked up."""
+    global _context
+    with _context_lock:
+        _context = None
 
 
 def _host_of(url):
@@ -33,7 +58,8 @@ def request_json(url, method='GET', headers=None, body=None, timeout=20.0, retri
             request.add_header(key, value)
 
         try:
-            with urllib.request.urlopen(request, timeout=timeout) as response:
+            with urllib.request.urlopen(request, timeout=timeout,
+                                        context=ssl_context()) as response:
                 text = response.read().decode('utf-8', errors='replace')
                 return _decode(response.status, text)
         except urllib.error.HTTPError as err:
@@ -53,7 +79,15 @@ def request_json(url, method='GET', headers=None, body=None, timeout=20.0, retri
                 raise error
             last_error = error
             time.sleep(_retry_delay(err.headers.get('Retry-After'), base_delay, attempt))
+        except tls.CertificateProblem as err:
+            # A misconfigured CA bundle is the same on every attempt.
+            raise HttpError(str(err), 0, None)
         except Exception as err:  # timeouts, DNS, connection resets
+            cause = getattr(err, 'reason', err)
+            if tls.is_certificate_error(cause) or tls.is_certificate_error(err):
+                # Retrying a certificate this machine will not accept only
+                # spends three times as long arriving at the same answer.
+                raise HttpError(tls.describe(cause, _host_of(url)), 0, None)
             last_error = HttpError('%s: %s' % (_host_of(url), err), 0, None)
             if attempt == retries:
                 raise last_error
